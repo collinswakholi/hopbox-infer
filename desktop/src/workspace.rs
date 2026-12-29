@@ -1,8 +1,10 @@
-use crate::ui::Signal;
 use anyhow::{ensure, Context, Result};
-use hopbox_desktop::config::{self, Class, Event, Job, Role};
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use eframe::egui;
+use hopbox_desktop::{
+    config::{self, Class, Event, Job, Role},
+    runtime,
+};
+use opencv::{imgproc, prelude::*};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -12,18 +14,16 @@ use std::{
     sync::mpsc,
     thread,
 };
-use tao::event_loop::EventLoopProxy;
 
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 fn name(p: &Path) -> String {
     p.file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned()
 }
-fn entry(p: PathBuf) -> Value {
-    json!({"name":name(&p),"path":p})
-}
-fn list(path: &Path, importing: bool) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+fn list(path: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     use std::os::windows::fs::MetadataExt;
     let (mut dirs, mut photos) = (vec![], vec![]);
     for item in fs::read_dir(path).with_context(|| format!("Cannot read {}", path.display()))? {
@@ -35,12 +35,11 @@ fn list(path: &Path, importing: bool) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
             continue;
         }
         if t.is_dir() {
-            if importing
-                && (n.starts_with(['.', '_'])
-                    || ["_complete", "_Results", "_HopBox", "_HopBox-Infer"]
-                        .iter()
-                        .any(|s| n.ends_with(s))
-                    || matches!(&*n, "Chart_Detections" | "Image_Predictions"))
+            if n.starts_with(['.', '_'])
+                || ["_complete", "_Results", "_HopBox", "_HopBox-Infer"]
+                    .iter()
+                    .any(|s| n.ends_with(s))
+                || matches!(&*n, "Chart_Detections" | "Image_Predictions")
             {
                 continue;
             }
@@ -54,128 +53,94 @@ fn list(path: &Path, importing: bool) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     }
     Ok((dirs, photos))
 }
-pub fn browse(path: &str) -> Result<Value> {
-    let path = if path.is_empty() {
-        PathBuf::from(std::env::var_os("USERPROFILE").context("Home directory")?)
-    } else {
-        path.into()
-    };
-    let (dirs, files) = list(&path, false)?;
-    let drives: Vec<_> = ('A'..='Z')
-        .map(|d| format!("{d}:\\"))
-        .filter(|d| Path::new(d).exists())
-        .collect();
-    Ok(json!({
-        "path": path,
-        "drives": drives,
-        "parent": path.parent(),
-        "dirs": dirs.into_iter().map(entry).collect::<Vec<_>>(),
-        "files": files.into_iter().map(entry).collect::<Vec<_>>(),
-    }))
+
+pub struct Folder {
+    pub path: PathBuf,
+    pub depth: usize,
+    pub end: usize,
+    pub photos: Vec<PathBuf>,
+    pub checked: bool,
+    pub total: usize,
+    pub count: usize,
+    pub collapsed: bool,
 }
-pub fn pick(purpose: &str, start: &str) -> Result<Value> {
-    let mut picker = rfd::FileDialog::new();
-    if Path::new(start).is_dir() {
-        picker = picker.set_directory(start);
-    }
-    if purpose == "import" {
-        return Ok(match picker.pick_folders() {
-            Some(paths) => json!({"paths":paths}),
-            None => json!({"cancelled":true}),
+impl Folder {
+    fn add(out: &mut Vec<Self>, path: PathBuf, depth: usize, photos: Vec<PathBuf>) {
+        let total = photos.len();
+        out.push(Self {
+            path,
+            depth,
+            end: out.len() + 1,
+            photos,
+            checked: true,
+            total,
+            count: total,
+            collapsed: false,
         });
     }
-    let path = match purpose {
-        "output" => picker.pick_folder(),
-        "model" => picker
-            .add_filter("Detection model", &["onnx", "pt"])
-            .pick_file(),
-        "reference" => picker
-            .add_filter(
-                "Reference photo",
-                &["jpg", "jpeg", "png", "tif", "tiff", "bmp"],
-            )
-            .pick_file(),
-        _ => anyhow::bail!("Unknown picker"),
-    };
-    Ok(json!({"path":path,"cancelled":path.is_none()}))
 }
-fn node(path: &Path, photos: Vec<PathBuf>, children: Vec<Value>) -> Value {
-    let total = photos.len()
-        + children
-            .iter()
-            .map(|v| v["total"].as_u64().unwrap_or_default() as usize)
-            .sum::<usize>();
-    json!({"name":name(path),"path":path,"total":total,"images":photos.into_iter().map(entry).collect::<Vec<_>>(),"children":children})
-}
-pub fn scan(paths: Vec<PathBuf>) -> Result<(Value, HashSet<PathBuf>)> {
-    fn visit(path: &Path, allowed: &mut HashSet<PathBuf>) -> Result<Value> {
-        let (dirs, photos) = list(path, true)?;
-        allowed.extend(photos.iter().cloned());
-        let mut children = vec![];
-        for d in dirs {
-            let child = visit(&d, allowed)?;
-            if child["total"] != 0 {
-                children.push(child)
-            }
+pub fn scan(paths: Vec<PathBuf>) -> Result<Vec<Folder>> {
+    fn visit(path: PathBuf, depth: usize, out: &mut Vec<Folder>) -> Result<usize> {
+        let (dirs, photos) = list(&path)?;
+        let i = out.len();
+        let mut total = photos.len();
+        Folder::add(out, path, depth, photos);
+        for child in dirs {
+            total += visit(child, depth + 1, out)?;
         }
-        Ok(node(path, photos, children))
+        if total == 0 {
+            out.pop();
+        } else {
+            out[i].end = out.len();
+            out[i].total = total;
+            out[i].count = total;
+        }
+        Ok(total)
     }
-    let mut allowed = HashSet::new();
-    let mut trees = vec![];
-    let mut folders = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut roots = BTreeSet::new();
     let mut loose = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
     for p in paths {
         if p.is_dir() {
-            folders.insert(p);
+            roots.insert(p);
         } else if p.is_file() && config::image_file(&p) {
             loose
-                .entry(p.parent().context("Choose a folder")?.to_owned())
+                .entry(p.parent().context("No folder")?.to_owned())
                 .or_default()
                 .insert(p);
         }
     }
-    for path in &folders {
-        if path.ancestors().skip(1).any(|p| folders.contains(p)) {
-            continue;
-        }
-        let tree = visit(path, &mut allowed)?;
-        if tree["total"] != 0 {
-            trees.push(tree);
+    for p in &roots {
+        if !p.ancestors().skip(1).any(|a| roots.contains(a)) {
+            visit(p.clone(), 0, &mut out)?;
         }
     }
-    for (dir, files) in loose {
-        if dir.ancestors().any(|p| folders.contains(p)) {
-            continue;
+    for (p, files) in loose {
+        if !p.ancestors().any(|a| roots.contains(a)) {
+            Folder::add(&mut out, p, 0, files.into_iter().collect());
         }
-        allowed.extend(files.iter().cloned());
-        trees.push(node(&dir, files.into_iter().collect(), vec![]));
     }
-    ensure!(!trees.is_empty(), "No supported photos found");
-    let tree = if trees.len() == 1 {
-        trees.remove(0)
-    } else {
-        let dir = PathBuf::from(trees[0]["path"].as_str().unwrap_or(""));
-        node(dir.parent().unwrap_or(&dir), vec![], trees)
-    };
-    Ok((tree, allowed))
+    ensure!(!out.is_empty(), "No supported photos found");
+    Ok(out)
+}
+pub fn check(folders: &mut [Folder], idx: usize, on: bool) {
+    let end = folders[idx].end;
+    let old = folders[idx].count;
+    for f in &mut folders[idx..end] {
+        f.checked = on;
+        f.count = if on { f.total } else { 0 };
+    }
+    let count = folders[idx].count;
+    for parent in &mut folders[..idx] {
+        if parent.end > idx {
+            parent.count = parent.count - old + count;
+        }
+    }
 }
 
-#[derive(Clone, Default)]
 pub struct Mapping {
     pub model: Option<PathBuf>,
     pub classes: Vec<Class>,
-}
-impl Mapping {
-    pub fn path(&self) -> PathBuf {
-        self.model
-            .clone()
-            .unwrap_or_else(|| config::models().join("hops_fp32.onnx"))
-    }
-    pub fn describe(&self, pending: bool) -> Value {
-        let path = self.path();
-        let classes:Vec<_>=self.classes.iter().enumerate().map(|(index,c)|json!({"index":index,"source":c.source,"display":c.display,"role":c.role})).collect();
-        json!({"name":name(&path),"path":path,"classes":classes,"count":classes.len(),"needs_map":pending})
-    }
 }
 fn legacy_classes(path: &Path) -> Option<Vec<Class>> {
     let raw = fs::read(config::state().parent()?.join("models/classmap.json")).ok()?;
@@ -279,12 +244,67 @@ pub fn load_model(mut path: PathBuf, size: usize) -> Result<Mapping> {
     })
 }
 
+pub enum Message {
+    Changed(u64, bool),
+    Plots(u64, Result<(egui::ColorImage, Vec<u8>)>),
+    Event(Event),
+    Lost(String),
+    Folder(Result<Vec<Folder>>),
+    Picture(u64, Result<egui::ColorImage>),
+    Mapping(Result<Mapping>),
+}
+#[derive(Clone)]
+pub struct Sender {
+    pub tx: mpsc::Sender<Message>,
+    pub ctx: egui::Context,
+}
+impl Sender {
+    pub fn post(&self, m: Message) {
+        if self.tx.send(m).is_ok() {
+            self.ctx.request_repaint()
+        }
+    }
+    pub fn background(&self, f: impl FnOnce() -> Message + Send + 'static) {
+        let tx = self.clone();
+        thread::spawn(move || tx.post(f()));
+    }
+    pub fn images(&self) -> mpsc::Sender<(u64, PathBuf)> {
+        let tx = self.clone();
+        let (send, recv) = mpsc::channel::<(u64, PathBuf)>();
+        thread::spawn(move || {
+            while let Ok(first) = recv.recv() {
+                let (id, path) = recv.try_iter().last().unwrap_or(first);
+                tx.post(Message::Picture(id, thumbnail(&path)));
+            }
+        });
+        send
+    }
+}
+pub fn thumbnail(path: &Path) -> Result<egui::ColorImage> {
+    let mut img = runtime::read(path)?;
+    let scale = 2400. / img.cols().max(img.rows()) as f64;
+    if scale < 1. {
+        img = runtime::resize(
+            &img,
+            (img.cols() as f64 * scale).max(1.) as _,
+            (img.rows() as f64 * scale).max(1.) as _,
+            imgproc::INTER_AREA,
+        )?;
+    }
+    let mut rgb = Mat::default();
+    imgproc::cvt_color_def(&img, &mut rgb, imgproc::COLOR_BGR2RGB)?;
+    Ok(egui::ColorImage::from_rgb(
+        [img.cols() as _, img.rows() as _],
+        rgb.data_bytes()?,
+    ))
+}
+
 // A warm worker owns all sessions. Requests and responses use private pipes.
 pub struct Process {
     input: mpsc::Sender<config::Command>,
 }
 impl Process {
-    pub fn start(tx: EventLoopProxy<Signal>) -> Result<Self> {
+    pub fn start(tx: Sender) -> Result<Self> {
         let mut child = Command::new(std::env::current_exe()?)
             .arg("--worker")
             .creation_flags(0x08000000)
@@ -309,13 +329,13 @@ impl Process {
         });
         thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
-                let e = serde_json::from_str(&line).unwrap_or(Event::Log(line));
-                if tx.send_event(Signal::Worker(e)).is_err() {
-                    break;
+                match serde_json::from_str(&line) {
+                    Ok(e) => tx.post(Message::Event(e)),
+                    Err(_) => tx.post(Message::Event(Event::Log(line))),
                 }
             }
             let status = child.wait();
-            let _ = tx.send_event(Signal::Lost(format!("Worker closed · {status:?}")));
+            tx.post(Message::Lost(format!("Worker closed · {status:?}")));
         });
         Ok(Self { input })
     }

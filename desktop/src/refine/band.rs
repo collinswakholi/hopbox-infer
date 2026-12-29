@@ -6,16 +6,7 @@ use anyhow::{ensure, Result};
 use opencv::prelude::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[repr(C)]
-struct Edge {
-    i: i32,
-    j: i32,
-    weight: f64,
-}
-extern "C" {
-    fn hopbox_cluster_draws(first: *mut u32, fractions: *mut f64);
-    fn hopbox_solve_band(n: i32, t: *const f64, m: i32, e: *const Edge, out: *mut u8) -> i32;
-}
+use super::graph::{self, Edge};
 
 #[derive(Default, Clone, Copy)]
 struct Sum {
@@ -292,10 +283,7 @@ pub(super) fn solve(img: &Mat, labels: &mut Mat, stop: &AtomicBool) -> Result<()
     }
     drop(slots);
     let mut models = {
-        let mut first = [0u32; 2];
-        let mut draws = [0f64; 24];
-        // SAFETY: the native RNG writes two indices and exactly 24 fractions.
-        unsafe { hopbox_cluster_draws(first.as_mut_ptr(), draws.as_mut_ptr()) };
+        let (first, draws) = graph::cluster_draws();
         [
             seed(&colors, &ordered[0], 0, first[0], &draws[..12])?,
             seed(&colors, &ordered[1], 1, first[1], &draws[12..])?,
@@ -365,20 +353,7 @@ pub(super) fn solve(img: &Mat, labels: &mut Mat, stop: &AtomicBool) -> Result<()
         for (term, (&(.., k), prior)) in costs.iter_mut().zip(pixels.iter().zip(&bias)) {
             *term = [colors[k].cost[0] + prior[1], colors[k].cost[1] + prior[0]];
         }
-        // SAFETY: costs has two doubles and mask has one byte per vertex.
-        // Edge uses C layout and only indexes this dense vertex array. The
-        // native solver borrows all three arrays only for this call.
-        let result = unsafe {
-            hopbox_solve_band(
-                n as i32,
-                costs.as_ptr().cast(),
-                edges.len() as i32,
-                edges.as_ptr(),
-                mask.as_mut_ptr(),
-            )
-        };
-        ensure!(result != -2, "Out of memory in GrabCut");
-        ensure!(result == 0, "Graph solve failed");
+        graph::solve(&costs, &edges, &mut mask, stop)?;
         for (&(i, k), &value) in pixels.iter().zip(&mask) {
             let from = (seeds[i] & 1) as usize;
             let to = value as usize;

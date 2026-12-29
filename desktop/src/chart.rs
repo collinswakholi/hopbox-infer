@@ -112,53 +112,67 @@ fn preprocess(
     });
     Ok(())
 }
-pub fn fit(img: &Mat, chart: &ChartDetection, opts: &Settings) -> Result<(Mat, Value)> {
-    let (mut x, mut y, mut r, mut b) = (img.cols(), img.rows(), 0, 0);
-    for p in chart.patch_obbs.iter().flat_map(|q| q.points()) {
-        x = x.min((p.x.floor() as i32 - 8).max(0));
-        y = y.min((p.y.floor() as i32 - 8).max(0));
-        r = r.max((p.x.ceil() as i32 + 9).min(img.cols()));
-        b = b.max((p.y.ceil() as i32 + 9).min(img.rows()));
-    }
-    ensure!(r > x && b > y, "Empty correction window");
-    if (r - x) as f64 * (b - y) as f64 > 0.55 * img.total() as f64 {
-        (x, y, r, b) = (0, 0, img.cols(), img.rows())
-    }
-    let obbs = chart
-        .patch_obbs
-        .iter()
-        .map(|q| q.points().map(|p| [p.x - x as f64, p.y - y as f64]))
-        .collect::<Vec<_>>();
-    let handshake = json!({"patch_obbs":obbs,"cli_chart":cli_chart_from_detector(&chart.chart_type),"chart_type":chart.chart_type});
-    let mut crop = Mat::default();
-    imgproc::cvt_color_def(
-        &img.roi(Rect::new(x, y, r - x, b - y))?,
-        &mut crop,
-        imgproc::COLOR_BGR2RGB,
-    )?;
-    let rgb = image::RgbImage::from_raw(
-        crop.cols() as _,
-        crop.rows() as _,
-        crop.data_bytes()?.to_vec(),
-    )
-    .context("Invalid chart crop")?;
-    let mut timer = runtime::StageTimer::start();
-    let outcome = fit_chart(
-        &rgb,
-        handshake,
-        &opts.method,
-        opts.gamma,
-        opts.white_balance,
-    )?;
-    timer.record("chart_fit");
-    let corrected = apply(img, &outcome.saved)?;
-    timer.record("color_apply");
-    Ok((corrected, outcome.report_json))
+// Reuse scratch allocations across one request. The bitmaps describe only this
+// image. Every key read by remapping has just been overwritten with its
+// newly fitted value, even after a failed or high-entropy previous frame.
+#[derive(Default)]
+pub(crate) struct Palette {
+    map: Vec<[u8; 3]>,
+    bitmaps: Vec<u64>,
 }
-
+impl Palette {
+    pub(crate) fn fit(
+        &mut self,
+        img: &mut Mat,
+        chart: &ChartDetection,
+        opts: &Settings,
+    ) -> Result<Value> {
+        let (mut x, mut y, mut r, mut b) = (img.cols(), img.rows(), 0, 0);
+        for p in chart.patch_obbs.iter().flat_map(|q| q.points()) {
+            x = x.min((p.x.floor() as i32 - 8).max(0));
+            y = y.min((p.y.floor() as i32 - 8).max(0));
+            r = r.max((p.x.ceil() as i32 + 9).min(img.cols()));
+            b = b.max((p.y.ceil() as i32 + 9).min(img.rows()));
+        }
+        ensure!(r > x && b > y, "Empty correction window");
+        if (r - x) as f64 * (b - y) as f64 > 0.55 * img.total() as f64 {
+            (x, y, r, b) = (0, 0, img.cols(), img.rows())
+        }
+        let obbs = chart
+            .patch_obbs
+            .iter()
+            .map(|q| q.points().map(|p| [p.x - x as f64, p.y - y as f64]))
+            .collect::<Vec<_>>();
+        let handshake = json!({"patch_obbs":obbs,"cli_chart":cli_chart_from_detector(&chart.chart_type),"chart_type":chart.chart_type});
+        let mut crop = Mat::default();
+        imgproc::cvt_color_def(
+            &img.roi(Rect::new(x, y, r - x, b - y))?,
+            &mut crop,
+            imgproc::COLOR_BGR2RGB,
+        )?;
+        let rgb = image::RgbImage::from_raw(
+            crop.cols() as _,
+            crop.rows() as _,
+            crop.data_bytes()?.to_vec(),
+        )
+        .context("Invalid chart crop")?;
+        let mut timer = runtime::StageTimer::start();
+        let outcome = fit_chart(
+            &rgb,
+            handshake,
+            &opts.method,
+            opts.gamma,
+            opts.white_balance,
+        )?;
+        timer.record("chart_fit");
+        apply(img, &outcome.saved, self)?;
+        timer.record("color_apply");
+        Ok(outcome.report_json)
+    }
+}
 // The original full-frame kernel expects an RGB-major 33³ encoded LUT,
 // followed by the sRGB D65 matrices, white point and fitted stage parameters.
-fn apply(img: &Mat, saved: &SavedPipeline) -> Result<Mat> {
+fn apply(img: &mut Mat, saved: &SavedPipeline, palette: &mut Palette) -> Result<()> {
     let m = saved.correction.as_ref().context("Missing correction")?;
     let n = m.coefficients.len() / 3;
     ensure!([3, 6, 13].contains(&n), "Unexpected color model");
@@ -246,14 +260,9 @@ fn apply(img: &Mat, saved: &SavedPipeline) -> Result<Mat> {
     } else {
         p.resize(p.len() + 32, 0.);
     }
-    let mut out = Mat::new_rows_cols_with_default(
-        img.rows(),
-        img.cols(),
-        core::CV_8UC3,
-        core::Scalar::all(0.),
-    )?;
-    let bytes = img.data_bytes()?;
-    ensure!(bytes.len() == img.total() * 3, "Invalid frame length");
+    let pixels = img.total();
+    let bytes = img.data_bytes_mut()?;
+    ensure!(bytes.len() == pixels * 3, "Invalid frame length");
     let correct = |src: &[u8], dst: &mut [u8]| -> Result<()> {
         ensure!(
             src.len() == dst.len() && src.len().is_multiple_of(3),
@@ -270,7 +279,7 @@ fn apply(img: &Mat, saved: &SavedPipeline) -> Result<Mat> {
                 p.len(),
                 saved.gc_model.is_some() as i32,
                 saved.wb_diag.is_some() as i32,
-                (img.total() >= 1024) as i32,
+                (pixels >= 1024) as i32,
                 (knots >= 2) as i32,
                 knots as _,
                 coeff as _,
@@ -279,70 +288,135 @@ fn apply(img: &Mat, saved: &SavedPipeline) -> Result<Mat> {
         ensure!(code == 0, "Color application failed");
         Ok(())
     };
-    map_colors(bytes, out.data_bytes_mut()?, correct)?;
-    Ok(out)
+    if !map_colors(palette, bytes, correct)? {
+        let mut out = Mat::new_rows_cols_with_default(
+            img.rows(),
+            img.cols(),
+            core::CV_8UC3,
+            core::Scalar::all(0.),
+        )?;
+        correct(img.data_bytes()?, out.data_bytes_mut()?)?;
+        *img = out;
+    }
+    Ok(())
 }
 
 // One exact 24-bit BGR key per observed color. Never share a palette across
 // photos, even when their chart type and fitted method match.
 fn map_colors(
-    src: &[u8],
-    dst: &mut [u8],
+    palette: &mut Palette,
+    src: &mut [u8],
     correct: impl Fn(&[u8], &mut [u8]) -> Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
     use rayon::prelude::*;
     let pixels = src.len() / 3;
     let limit = (pixels / 4).min(1 << 20);
-    let mut map = Vec::<[u8; 3]>::new();
+    let map = &mut palette.map;
     let mut colors = Vec::new();
     let mut mapped = Vec::new();
     if pixels < 1_000_000
         || !runtime::memory_available(96 << 20)
-        || map.try_reserve_exact(1 << 24).is_err()
+        || map
+            .try_reserve_exact((1usize << 24).saturating_sub(map.len()))
+            .is_err()
         || colors.try_reserve_exact(limit * 3).is_err()
         || mapped.try_reserve_exact(limit * 3).is_err()
     {
-        return correct(src, dst);
+        return Ok(false);
     }
     map.resize(1 << 24, [0; 3]);
     let key = |c: &[u8]| c[0] as usize | (c[1] as usize) << 8 | (c[2] as usize) << 16;
-    for c in src.chunks_exact(3) {
-        let seen = &mut map[key(c)][0];
-        if *seen == 0 {
-            if colors.len() == limit * 3 {
-                // High-entropy input. Bound scratch memory and use the dense path.
-                return correct(src, dst);
+    let mut timer = runtime::StageTimer::start();
+    // Per-shard bitmaps eliminate contention when adjacent pixels
+    // share a color. A set bit is an exact BGR key, never a bin.
+    let shards = rayon::current_num_threads().clamp(1, 8);
+    const WORDS: usize = 1 << 18;
+    let bits = &mut palette.bitmaps;
+    if bits
+        .try_reserve_exact((WORDS * shards).saturating_sub(bits.len()))
+        .is_err()
+    {
+        return Ok(false);
+    }
+    bits.resize(WORDS * shards, 0);
+    bits.par_chunks_mut(WORDS)
+        .zip(src.par_chunks(3 * pixels.div_ceil(shards)))
+        .for_each(|(seen, part)| {
+            seen.fill(0);
+            for c in part.chunks_exact(3) {
+                let id = key(c);
+                seen[id >> 6] |= 1u64 << (id & 63);
             }
-            colors.extend_from_slice(c);
-            *seen = 1;
+        });
+    let (first, rest) = bits.split_at_mut(WORDS);
+    const BLOCK: usize = 4096;
+    first
+        .par_chunks_mut(BLOCK)
+        .enumerate()
+        .for_each(|(i, dst)| {
+            for shard in rest.chunks_exact(WORDS) {
+                for (word, value) in dst.iter_mut().zip(&shard[i * BLOCK..]) {
+                    *word |= value;
+                }
+            }
+        });
+    for (index, mut word) in first.iter().copied().enumerate() {
+        while word != 0 {
+            if colors.len() == limit * 3 {
+                return Ok(false);
+            }
+            let k = (index as u32) << 6 | word.trailing_zeros();
+            colors.extend_from_slice(&k.to_le_bytes()[..3]);
+            word &= word - 1;
         }
     }
+    timer.record("palette_collect");
     mapped.resize(colors.len(), 0);
     correct(&colors, &mut mapped)?;
+    timer.record("palette_correct");
     for (a, b) in colors.chunks_exact(3).zip(mapped.chunks_exact(3)) {
         map[key(a)].copy_from_slice(b);
     }
-    dst.par_chunks_mut(3 * 16384)
-        .zip(src.par_chunks(3 * 16384))
-        .for_each(|(out, input)| {
-            for (a, b) in input.chunks_exact(3).zip(out.chunks_exact_mut(3)) {
-                b.copy_from_slice(&map[key(a)]);
-            }
-        });
-    Ok(())
+    // The original pixels have no remaining readers. Delay the first write
+    // until the complete mapping is ready so failed fits leave previews intact.
+    src.par_chunks_mut(3 * 16384).for_each(|out| {
+        for pixel in out.chunks_exact_mut(3) {
+            pixel.copy_from_slice(&map[key(pixel)]);
+        }
+    });
+    timer.record("palette_remap");
+    Ok(true)
 }
 #[test]
 fn palette_preserves_black_white_and_distinct_channel_triples() -> Result<()> {
     let input = [0u8, 0, 0, 255, 255, 255, 1, 0, 0, 0, 1, 0, 0, 0, 1].repeat(210_000);
-    let mut dst = vec![0; input.len()];
+
+    let mut palette = Palette::default();
     for k in [0x17, 0xca] {
-        map_colors(&input, &mut dst, |src, out| {
+        let mut dst = input.clone();
+        assert!(map_colors(&mut palette, &mut dst, |src, out| {
             for (a, b) in src.iter().zip(out) {
                 *b = a ^ k;
             }
             Ok(())
-        })?;
+        })?);
         assert!(input.iter().zip(&dst).all(|(a, b)| a ^ k == *b));
     }
+    Ok(())
+}
+
+#[test]
+fn failed_mapping_keeps_original_and_clears_scratch_before_retry() -> Result<()> {
+    let mut palette = Palette::default();
+    let mut frame = [1, 20, 255].repeat(1_000_001);
+    assert!(map_colors(&mut palette, &mut frame, |_, _| anyhow::bail!("fit failed")).is_err());
+    assert!(frame.chunks_exact(3).all(|p| p == [1, 20, 255]));
+    frame.fill(0);
+    assert!(map_colors(&mut palette, &mut frame, |keys, values| {
+        assert_eq!(keys, [0, 0, 0]);
+        values.fill(9);
+        Ok(())
+    })?);
+    assert!(frame.iter().all(|&b| b == 9));
     Ok(())
 }

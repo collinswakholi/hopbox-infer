@@ -165,8 +165,8 @@ pub fn root() -> PathBuf {
     }
     dir.to_owned()
 }
-pub fn model_stamp(model: &Path) -> Result<Vec<(u64, std::time::SystemTime)>> {
-    [
+pub fn model_files(model: &Path) -> Vec<PathBuf> {
+    vec![
         model.to_owned(),
         model.with_extension("json"),
         models().join("best_assemble_fp32_1280.onnx"),
@@ -179,12 +179,16 @@ pub fn model_stamp(model: &Path) -> Result<Vec<(u64, std::time::SystemTime)>> {
         models().join("qr/sr.prototxt"),
         models().join("qr/sr.caffemodel"),
     ]
-    .iter()
-    .map(|path| {
-        let m = fs::metadata(path).with_context(|| format!("Missing model {}", path.display()))?;
-        Ok((m.len(), m.modified()?))
-    })
-    .collect::<Result<Vec<_>>>()
+}
+pub fn model_stamp(model: &Path) -> Result<Vec<(u64, std::time::SystemTime)>> {
+    model_files(model)
+        .iter()
+        .map(|path| {
+            let m =
+                fs::metadata(path).with_context(|| format!("Missing model {}", path.display()))?;
+            Ok((m.len(), m.modified()?))
+        })
+        .collect::<Result<Vec<_>>>()
 }
 pub fn models() -> PathBuf {
     root().join("models/portable")
@@ -193,7 +197,8 @@ pub fn state() -> PathBuf {
     std::env::var_os("HOPBOX_STATE_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("HopBox-Infer")
+            PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+                .join(concat!("HopBox-Infer-", env!("CARGO_PKG_VERSION")))
         })
         .join("desktop")
 }

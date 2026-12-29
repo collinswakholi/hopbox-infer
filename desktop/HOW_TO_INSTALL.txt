@@ -1,7 +1,7 @@
 HopBox Infer for 64-bit Windows
 
 Before you start
-Use Windows 10 or 11 x64 with Microsoft Edge WebView2 Runtime. The setup
+Use Windows 10 or 11 x64 with the bundled native runtime. The setup
 wizard also uses .NET Framework 4.8. Allow at least 1.4 GB free for setup
 plus space for photos and results. No separate GPU pack is needed.
 

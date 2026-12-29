@@ -188,7 +188,7 @@ public sealed class InstallWizard : Form {
         AddLabel("Choose a location approved by your administrator. Program Files may require\nadministrator consent. User data is stored separately; the app runs as your user.",30,197,600,48,9,FontStyle.Regular);
         AddLabel("Components",30,264,580,25,11,FontStyle.Bold);
 #if DESKTOP_PAYLOAD
-        AddLabel("✓  Desktop, CPU + DirectML  (requires WebView2 Runtime)",30,298,600,27,10,FontStyle.Bold);
+        AddLabel("✓  Native Rust desktop, CPU + DirectML",30,298,600,27,10,FontStyle.Bold);
 #else
         AddLabel("✓  Core, CPU + DirectML  (required, about 584 MB)",30,298,600,27,10,FontStyle.Bold);
 #endif

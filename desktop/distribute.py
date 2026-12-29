@@ -105,7 +105,7 @@ def main():
     for name in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "SECURITY_AND_STARTUP.md",
                  "desktop/VALIDATION.md", "desktop/PERFORMANCE.md", "desktop/HOW_TO_INSTALL.txt"):
         shutil.copyfile(ROOT / name, out / Path(name).name)
-    shutil.copyfile(ROOT / "desktop/README.md", out / "BUILD.md")
+    shutil.copyfile(ROOT / "desktop/BUILD.md", out / "BUILD.md")
     shutil.copyfile(ROOT / "docs/build-inputs-1.0.0.json", out / "BUILD_INPUTS.json")
     provenance = {
         "version": version, "commit": commit, "platform": "Windows x64",

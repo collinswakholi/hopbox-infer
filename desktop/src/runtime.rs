@@ -106,6 +106,10 @@ pub(crate) fn available_cpus() -> usize {
 }
 
 pub(crate) fn working_budget() -> Option<u64> {
+    #[cfg(feature = "ui-check")]
+    if std::env::var("HOPBOX_FAULT").as_deref() == Ok("budget") {
+        return Some(250 << 20);
+    }
     use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
@@ -181,12 +185,24 @@ fn build_session(
     shape: Option<[usize; 3]>,
     limit: Option<usize>,
 ) -> Result<Session> {
+    #[cfg(feature = "ui-check")]
+    match std::env::var("HOPBOX_FAULT").as_deref() {
+        Ok("adapter") if a.discrete && shape.is_some() => bail!("Test adapter out of memory"),
+        Ok("batch") if shape.is_some_and(|s| s[0] > 1) => bail!("Test batch out of memory"),
+        _ => {}
+    }
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let threads = std::env::var("HOPBOX_THREADS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(24usize)
         .clamp(1, cores);
+    // Plan tensor lifetimes for one bounded, fixed segmentation shape.
+    // Leave the CPU arena off so changing models or batch sizes cannot
+    // accumulate reserved blocks. DirectML and variable OCR stay unchanged.
+    let cpu_fixed = a.id == "cpu"
+        && shape.is_some_and(|[batch, h, w]| batch == 1 && w.max(h) <= 2048)
+        && memory_available(3 << 30);
     let mut b = Session::builder()?
         .with_intra_threads(if let Some(n) = limit {
             threads.min(n)
@@ -198,7 +214,7 @@ fn build_session(
         .map_err(|e| anyhow::anyhow!(e.to_string()))?
         .with_parallel_execution(false)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?
-        .with_memory_pattern(false)
+        .with_memory_pattern(cpu_fixed)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?
         .with_intra_op_spinning(false)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -262,6 +278,15 @@ pub fn resize(img: &Mat, w: usize, h: usize, method: i32) -> Result<Mat> {
     Ok(out)
 }
 pub fn jpeg(img: &Mat, path: &Path, preview: bool) -> Result<()> {
+    #[cfg(feature = "ui-check")]
+    if !preview
+        && std::env::var("HOPBOX_FAULT").as_deref() == Ok("writer")
+        && path
+            .components()
+            .any(|c| c.as_os_str() == "Image_Predictions")
+    {
+        bail!("Test disk full while saving {}", path.display());
+    }
     let mut buf = Vector::new();
     let size = img.cols().max(img.rows()) as f64;
     let view;

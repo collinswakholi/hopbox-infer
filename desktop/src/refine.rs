@@ -1,5 +1,6 @@
 //! Optional Pheno Studio outline refinement for measured objects only.
 mod band;
+mod graph;
 #[cfg(test)]
 mod tests;
 

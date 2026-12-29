@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string] $Destination,
+    [switch] $Test,
     [switch] $NoZip
 )
 . "$PSScriptRoot\env.ps1"
@@ -30,6 +31,10 @@ try {
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join $sep
     cargo build --release --locked --offline --features portable --manifest-path $manifest --target-dir $portableTarget
     if ($LASTEXITCODE -ne 0) {throw 'Rust build failed'}
+    if ($Test) {
+        cargo test --release --locked --offline --features portable --lib --test measurement --manifest-path $manifest --target-dir $portableTarget
+        if ($LASTEXITCODE -ne 0) {throw 'Desktop tests failed'}
+    }
 } finally {
     $env:CARGO_ENCODED_RUSTFLAGS = $savedFlags
 }
@@ -37,11 +42,12 @@ $binary = Join-Path $portableTarget 'release\HopBox-Infer.exe'
 if ((Get-Item -LiteralPath $binary).VersionInfo.ProductVersion -ne $version) {throw 'Executable version mismatch'}
 $image = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($binary))
 foreach ($privatePath in @($env:USERPROFILE, $env:CARGO_HOME, $root)) {
-    if ($privatePath -and $image.IndexOf($privatePath, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    if ($privatePath -and ($image.IndexOf($privatePath, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+        $image.IndexOf($privatePath.Replace('\','/'), [StringComparison]::OrdinalIgnoreCase) -ge 0)) {
         throw 'Executable still contains a private build path'
     }
 }
-if ($image.Contains('HOPBOX_CHECK_PNG') -or $image.Contains('../.build-env')) {
+if ($image.Contains('HOPBOX_FAULT') -or $image.Contains('HOPBOX_TRIAL') -or $image.Contains('HOPBOX_CHECK_PNG') -or $image.Contains('../.build-env')) {
     throw 'Developer-only functionality present in the portable executable'
 }
 function Copy-HopBoxInput([string]$source,[string]$target,[string]$expected) {

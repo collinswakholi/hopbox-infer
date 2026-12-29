@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       retain_distribution:
-        description: Build package from public release inputs and retain it as an artifact
+        description: Rebuild the archived 1.0.0 Python distribution for comparison only
         type: boolean
         default: false
 
@@ -51,8 +51,10 @@ jobs:
           & ./development/tools/build_native.ps1
       - name: Compile C# launcher, diagnostics, setup and picker
         run: .build-env/Scripts/python.exe -B development/tools/check_windows_sources.py
-      - name: Check desktop dependency lock, scripts and JavaScript
+      - name: Check native desktop dependency lock, formatting and packaging scripts
         run: |
+          rustup component add rustfmt
+          if ($LASTEXITCODE -ne 0) { throw 'Rust formatter unavailable' }
           cargo metadata --manifest-path desktop/Cargo.toml --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc | Out-Null
           if ($LASTEXITCODE -ne 0) { throw 'Desktop dependency resolution failed' }
           foreach ($file in Get-ChildItem desktop/*.ps1) {
@@ -60,10 +62,11 @@ jobs:
             [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$parseErrors) | Out-Null
             if ($parseErrors) { throw ($parseErrors -join [Environment]::NewLine) }
           }
-          foreach ($file in Get-ChildItem desktop/web/*.js) {
-            node --check $file.FullName
-            if ($LASTEXITCODE -ne 0) { throw "Invalid JavaScript in $file" }
-          }
+          $rust = (Get-ChildItem desktop/src,desktop/tests -Recurse -Filter *.rs).FullName
+          rustfmt --edition 2021 --check --config skip_children=true desktop/build.rs @rust
+          if ($LASTEXITCODE -ne 0) { throw 'Check native desktop formatting' }
+          python -m py_compile desktop/distribute.py desktop/test_setup.py desktop/exercise.py
+          if ($LASTEXITCODE -ne 0) { throw 'Invalid desktop verification script' }
       - name: Numerical, allocation and adapter checks
         run: |
           foreach ($check in @('test_rust_science.py','test_postprocess.py','test_memory_recovery.py','test_gpu_selection.py')) {

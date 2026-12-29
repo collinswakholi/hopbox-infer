@@ -22,6 +22,8 @@ type Shape = [usize; 2];
 pub struct Segmenter {
     stride: usize,
     session: Option<([usize; 3], Session)>,
+    standby: Option<([usize; 3], Session)>,
+    consecutive: usize,
     input: Vec<f32>,
 }
 impl Segmenter {
@@ -34,11 +36,18 @@ impl Segmenter {
         Ok(Self {
             stride: b.stride,
             session: None,
+            standby: None,
+            consecutive: 0,
             input: vec![],
         })
     }
+    pub(crate) fn release_standby(&mut self) {
+        self.standby = None;
+    }
     pub fn clear(&mut self) {
         self.session = None;
+        self.consecutive = 0;
+        self.release_standby();
         self.input = vec![];
     }
     pub fn batch(
@@ -59,10 +68,51 @@ impl Segmenter {
         for ([h, w], ids) in groups {
             let mut timer = runtime::StageTimer::start();
             let key = [ids.len(), h, w];
-            if self.session.as_ref().is_none_or(|x| x.0 != key) {
-                self.session = None;
-                self.session = Some((key, runtime::session(&opts.graph(), device, Some(key))?));
+            // Keep a second model only for actively interleaved shapes.
+            // A long run of one shape should cost just one model.
+            let interleaved = self.consecutive < 4;
+            if self.standby.is_some()
+                && (!interleaved
+                    || !runtime::memory_available(1024 << 20)
+                    || runtime::remaining_vram(device).is_none_or(|b| b < 2 << 30))
+            {
+                self.release_standby();
             }
+            if self.session.as_ref().is_none_or(|x| x.0 != key) {
+                self.consecutive = 0;
+                // One spare batch-one graph, for alternating portrait,
+                // landscape and square inputs. Never retain large batch graphs.
+                let keep = interleaved
+                    && device.discrete
+                    && !device.generic
+                    && opts.imgsz <= 2048
+                    && ids.len() == 1
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|x| x.0[0] == 1 && x.0[1].max(x.0[2]) <= 2048)
+                    && runtime::memory_available(1536 << 20)
+                    && runtime::remaining_vram(device).is_some_and(|b| b > 6 << 30);
+                if !keep {
+                    self.release_standby();
+                }
+                if self.standby.as_ref().is_some_and(|v| v.0 == key) {
+                    std::mem::swap(&mut self.session, &mut self.standby);
+                } else {
+                    self.standby = if keep { self.session.take() } else { None };
+                    self.session = None;
+                    let build = || runtime::session(&opts.graph(), device, Some(key));
+                    let session = match build() {
+                        Err(err) if self.standby.is_some() && runtime::oom(&err) => {
+                            self.release_standby();
+                            build()?
+                        }
+                        result => result?,
+                    };
+                    self.session = Some((key, session));
+                }
+            }
+            self.consecutive = self.consecutive.saturating_add(1);
             let len = ids.len() * 3 * h * w;
             timer.record("segment_session");
             self.input

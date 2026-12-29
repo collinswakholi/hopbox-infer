@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod plots;
 mod ui;
 mod workspace;
 use anyhow::{bail, Result};
@@ -93,7 +94,21 @@ fn worker() -> Result<()> {
     });
     let mut worker = Worker::default();
     emit(Event::Ready);
-    for job in rx {
+    loop {
+        let job = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+            Ok(job) => job,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                worker.idle();
+                let Ok(job) = rx.recv() else { break };
+                job
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        #[cfg(feature = "ui-check")]
+        if std::env::var("HOPBOX_TRIAL").as_deref() == Ok("restart") && job.settings.device != "cpu"
+        {
+            std::process::exit(23);
+        }
         let result = worker.run(*job, &stop, emit);
         emit(Event::Finished {
             ok: result.is_ok(),

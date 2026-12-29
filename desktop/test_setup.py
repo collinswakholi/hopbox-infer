@@ -17,7 +17,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("distribution", type=Path)
     parser.add_argument("workspace", type=Path)
-    parser.add_argument("--previous-setup", type=Path, help="Optional trusted 1.0.0 installer")
+    parser.add_argument("--previous-setup", type=Path, help="Optional trusted previous installer")
     args = parser.parse_args()
     dist, work = args.distribution.resolve(), args.workspace.resolve()
     work.mkdir(parents=True, exist_ok=False)

@@ -22,6 +22,9 @@ pub struct Reader {
     cpu_only: bool,
 }
 impl Reader {
+    pub(crate) fn has_gpu_session(&self) -> bool {
+        self.ocr.is_some() && !self.cpu_only
+    }
     pub fn release_ocr(&mut self) {
         self.ocr = None;
         self.cpu_only = false;
@@ -55,6 +58,7 @@ impl Reader {
                 ((b + dy).ceil() as i32).min(img.rows()) - t,
             ))
         };
+        let mut timer = runtime::StageTimer::start();
         if self.qr.is_none() {
             let dir = models().join("qr");
             self.qr = Some(WeChatQRCode::new(
@@ -69,6 +73,7 @@ impl Reader {
             .as_mut()
             .unwrap()
             .detect_and_decode_def(&img.roi(crop(0.)?)?)?;
+        timer.record("qr_decode");
         if !tags.is_empty() {
             // Historical QR_info is the Python tuple representation.
             let items = tags
@@ -100,7 +105,9 @@ impl Reader {
         let zone = img.roi(crop(0.9)?)?.try_clone()?;
         let run = |cache: &mut Option<Ocr>, device: &Adapter| -> Result<String> {
             if cache.is_none() {
-                *cache = Some(Ocr::new(device)?)
+                let mut timer = runtime::StageTimer::start();
+                *cache = Some(Ocr::new(device)?);
+                timer.record("ocr_init");
             }
             cache.as_mut().unwrap().text(&zone)
         };

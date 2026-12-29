@@ -1,22 +1,22 @@
 [package]
 name = "hopbox-desktop"
-version = "1.0.1"
+version = "1.0.3"
 edition = "2021"
 license = "AGPL-3.0-only"
 
 [features]
+ui-check = []
 portable = []
-ui-check = ["dep:webview2-com", "windows/Win32_UI_Shell","windows/Win32_System_Com"]
 
 [[bin]]
 name = "HopBox-Infer"
 path = "src/main.rs"
 
 [build-dependencies]
-cc = "1"
 tauri-winres = "=0.3.7"
 
 [dependencies]
+eframe = {version="=0.37.0",default-features=false,features=["wgpu","default_fonts","clipboard"]}
 anyhow = "1"
 csv = "1.4"
 serde = {version="1",features=["derive"]}
@@ -26,10 +26,6 @@ sha2 = "0.10"
 rayon = "1"
 image = {version="0.25", default-features=false,features=["png","jpeg","bmp","tiff"]}
 rfd = "0.18"
-wry = {version="=0.57.2",default-features=false}
-tao = {version="=0.37.2",default-features=false, features=["rwh_06"]}
-url = "2"
-webview2-com = {version="=0.39.1",optional=true}
 ort = { version = "=2.0.0-rc.13", default-features=false, features=["api-24","load-dynamic","directml"] }
 opencv = {version="=0.102.0",default-features=false,features=["clang-runtime","imgproc","imgcodecs","wechat_qrcode"]}
 windows = {version="0.62",features=["Win32_Graphics_Dxgi","Win32_Foundation","Win32_System_SystemInformation","Win32_System_Threading"]}

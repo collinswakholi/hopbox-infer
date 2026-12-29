@@ -21,7 +21,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 struct Engine {
@@ -95,14 +95,38 @@ fn plan(job: &Job) -> Result<BTreeMap<PathBuf, Vec<PathBuf>>> {
     Ok(groups)
 }
 impl Worker {
+    // Keep only the current segmentation graph when idle. Consecutive
+    // folder commands can share hot sessions, never predictions or labels.
+    pub fn idle(&mut self) {
+        if let Some(e) = &mut self.engine {
+            e.segment.release_standby();
+            if e.device.discrete {
+                e.labels.release_ocr();
+            }
+        }
+    }
     pub fn run(&mut self, job: Job, stop: &AtomicBool, send: impl FnMut(Event)) -> Result<String> {
-        let batch = job.mode == Mode::Batch;
+        let batch =
+            job.mode == Mode::Batch && job.settings.batch_size == 1 && job.settings.imgsz <= 2048;
+        let may_keep = batch && job.settings.qr == "qr_ocr" && !job.settings.ocr_cpu;
+        if !batch {
+            self.idle();
+        }
+        if let Some(e) = &mut self.engine {
+            if e.device.discrete && (!may_keep || !e.has_reserve()) {
+                e.labels.release_ocr();
+            }
+        }
         let result = self.process(job, stop, send);
-        // DirectML can retain the largest CRAFT feature maps. Keep sessions
-        // for the folder run, then return that memory even on cancellation.
-        if let Some(engine) = &mut self.engine {
-            if batch && engine.device.discrete {
-                engine.labels.release_ocr();
+        if result.is_err() || stop.load(Ordering::Relaxed) {
+            self.idle();
+        } else if let Some(e) = &mut self.engine {
+            if e.device.discrete {
+                if !e.has_reserve() {
+                    self.idle();
+                } else if !may_keep || !e.labels.has_gpu_session() {
+                    e.labels.release_ocr();
+                }
             }
         }
         result
@@ -136,6 +160,11 @@ impl Worker {
             .as_ref()
             .is_none_or(|e| e.device != device || e.model != model || e.stamp != stamp)
         {
+            (p.send)(Event::Progress(
+                0,
+                job.photos.len(),
+                "Loading models".into(),
+            ));
             self.engine = None;
             self.engine = Some(Engine {
                 device,
@@ -161,6 +190,7 @@ impl Worker {
             s.method,
             job.photos.len()
         ));
+        let mut palette = chart::Palette::default();
         let mut reference = None;
         if let Some(c) = &s.calibration {
             if let Some(path) = &c.reference {
@@ -218,7 +248,7 @@ impl Worker {
                 // A rendezvous channel permits just one decoded frame ahead.
                 // The receiver lives inside the scope so every early return
                 // unblocks the reader before the staging directory is dropped.
-                let prefetched = if photos.len() > 1 && runtime::memory_available(1024 << 20) {
+                let mut prefetched = if photos.len() > 1 && runtime::memory_available(1024 << 20) {
                     let (tx, rx) = std::sync::mpsc::sync_channel(0);
                     let paths = &photos;
                     scope.spawn(move || {
@@ -233,7 +263,9 @@ impl Worker {
                 } else {
                     None
                 };
-                for paths in photos.chunks(batch) {
+                let mut advance: Option<Lookahead> = None;
+                let mut returning = None;
+                for (chunk, paths) in photos.chunks(batch).enumerate() {
                     p.check()?;
                     (p.send)(Event::Progress(
                         done,
@@ -243,17 +275,23 @@ impl Worker {
                     let tick = Instant::now();
                     let mut frames = vec![];
                     let mut names = vec![];
+                    let mut prepared = None;
                     for path in paths {
                         p.check()?;
-                        let decoded = match &prefetched {
-                            Some(rx) => {
-                                let frame = rx.recv();
-                                // Stop can close the channel while we wait for
-                                // a decode. Keep the UI's cancellation contract.
-                                p.check()?;
-                                frame.context("Photo decoder stopped")?
+                        let decoded = if let Some(ahead) = advance.take() {
+                            prepared = ahead.detected;
+                            ahead.frame
+                        } else {
+                            match &prefetched {
+                                Some(rx) => {
+                                    let frame = rx.recv();
+                                    // Stop can close the channel while we wait for
+                                    // a decode. Keep the UI's cancellation contract.
+                                    p.check()?;
+                                    frame.context("Photo decoder stopped")?
+                                }
+                                None => runtime::read(path),
                             }
-                            None => runtime::read(path),
                         };
                         match decoded {
                             Ok(img) => {
@@ -271,14 +309,20 @@ impl Worker {
                     if frames.is_empty() {
                         continue;
                     }
-                    let (objects, mut first_chart) =
-                        e.detect_batch(&frames, s, &mut p, done == 0)?;
+                    let ((objects, mut first_chart), segment_time, chart_time) = match prepared {
+                        Some(result) => (result.batch, result.segment, result.chart),
+                        None => (
+                            e.detect_batch(&frames, s, &mut p, done == 0)?,
+                            tick.elapsed(),
+                            Duration::ZERO,
+                        ),
+                    };
                     p.log(format!(
                         "Decode + segmentation · {:.3}s / {} photos",
-                        tick.elapsed().as_secs_f64(),
+                        segment_time.as_secs_f64(),
                         frames.len()
                     ));
-                    for ((path, img), det) in names.into_iter().zip(frames).zip(objects) {
+                    for ((path, mut img), det) in names.into_iter().zip(frames).zip(objects) {
                         p.check()?;
                         let name = path.file_name().unwrap().to_string_lossy();
                         (p.send)(Event::Progress(done, job.photos.len(), name.to_string()));
@@ -299,7 +343,19 @@ impl Worker {
                         }
                         let t1 = Instant::now();
                         p.check()?;
-                        let (corrected, report) = match chart::fit(&img, &face, s) {
+                        let next = prefetched
+                            .as_mut()
+                            .filter(|_| batch == 1 && chunk + 1 < photos.len() && e.can_prepare(s));
+                        let (fit, color_time) = if let Some(rx) = next {
+                            let (lookahead, fit, time) =
+                                e.fit_and_prepare(rx, &mut img, &face, s, stop, &mut palette)?;
+                            advance = Some(lookahead);
+                            (fit, time)
+                        } else {
+                            (palette.fit(&mut img, &face, s), t1.elapsed())
+                        };
+                        p.check()?;
+                        let report = match fit {
                             Err(err) if !runtime::oom(&err) => {
                                 p.log(format!("{name} · Color fit failed · {err:#}"));
                                 summary.errors += 1;
@@ -308,26 +364,19 @@ impl Worker {
                             }
                             v => v?,
                         };
-                        let t2 = Instant::now();
-                        p.check()?;
-                        let qr = match e
-                            .labels
-                            .read(&corrected, &det, s, &e.device, |line| p.log(line))
-                        {
-                            Err(err) if !runtime::oom(&err) => {
-                                p.log(format!("{name} · Label failed · {err:#}"));
-                                "NA".into()
-                            }
-                            v => v?,
+
+                        let corrected = img;
+                        let parallel = if e.device.discrete {
+                            runtime::memory_available(512 << 20)
+                        } else {
+                            e.host_overlap(s)
                         };
-                        let t3 = Instant::now();
-                        p.check()?;
-                        drop(img);
-                        let parallel = e.device.discrete && runtime::memory_available(512 << 20);
                         // Drain in input order, including when a GPU retry or a
                         // drop in free memory switches the next export to synchronous.
+                        let queue_label =
+                            parallel && s.qr != "off" && runtime::memory_available(1536 << 20);
                         let keep_one = parallel
-                            && refiner.is_some_and(|r| r.threads() >= 4)
+                            && (queue_label || refiner.is_some_and(|r| r.threads() >= 4))
                             && runtime::memory_available(1536 << 20);
                         let drain = pending.len().saturating_sub(usize::from(keep_one));
                         for task in pending.drain(..drain) {
@@ -340,26 +389,48 @@ impl Worker {
                                 summary.rejected += 1
                             }
                         }
-                        let output = PhotoExport {
+                        e.collect_reader(&mut returning)?;
+                        let mut output = PhotoExport {
                             name: name.into_owned(),
                             corrected,
                             det,
                             face,
                             reading: a,
-                            qr,
+                            qr: String::new(),
+                            warnings: Vec::new(),
                             report,
                             trace: job.trace,
-                            timings: [t1 - t, t2 - t1, t3 - t2],
+                            timings: [t1 - t + chart_time, color_time, Duration::ZERO],
                         };
-                        let save = move || output.render(dir, s, parallel, refiner);
                         done += 1;
-                        if parallel {
-                            pending.push_back(scope.spawn(save));
+                        p.check()?;
+                        if queue_label {
+                            // Only one reader can run at a time. Return its sessions
+                            // before rendering, so the next label can overlap export.
+                            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                            let device = e.device.clone();
+                            let mut reader = std::mem::take(&mut e.labels);
+                            returning = Some(rx);
+                            pending.push_back(scope.spawn(move || {
+                                let result = output.label(&mut reader, &device, s);
+                                let _ = tx.send((device, reader));
+                                result?;
+                                ensure!(!stop.load(Ordering::Relaxed), "Stopped");
+                                output.render(dir, s, parallel, refiner)
+                            }));
                         } else {
-                            save()?.append(&mut table, &mut p)?;
+                            output.label(&mut e.labels, &e.device, s)?;
+                            p.check()?;
+                            let save = move || output.render(dir, s, parallel, refiner);
+                            if parallel {
+                                pending.push_back(scope.spawn(save));
+                            } else {
+                                save()?.append(&mut table, &mut p)?;
+                            }
                         }
                     }
                 }
+                e.collect_reader(&mut returning)?;
                 for task in pending {
                     finish_export(task, &mut table, &mut p)?;
                 }
@@ -440,10 +511,26 @@ struct PhotoExport {
     face: ChartDetection,
     reading: Option<Reading>,
     qr: String,
+    warnings: Vec<String>,
     report: serde_json::Value,
     timings: [std::time::Duration; 3],
 }
 impl PhotoExport {
+    fn label(&mut self, reader: &mut Reader, device: &Adapter, s: &Settings) -> Result<()> {
+        let tick = Instant::now();
+        self.qr = match reader.read(&self.corrected, &self.det, s, device, |line| {
+            self.warnings.push(line)
+        }) {
+            Err(err) if !runtime::oom(&err) => {
+                self.warnings
+                    .push(format!("{} · Label failed · {err:#}", self.name));
+                "NA".into()
+            }
+            v => v?,
+        };
+        self.timings[2] = tick.elapsed();
+        Ok(())
+    }
     fn render(
         mut self,
         dir: &Path,
@@ -452,14 +539,12 @@ impl PhotoExport {
         refiner: Option<&Refiner>,
     ) -> Result<CompletedPhoto> {
         let jpg = Path::new(&self.name).with_extension("jpg");
-        let chart_image = || -> Result<_> {
-            let start = Instant::now();
-            let mut annotated = self.corrected.try_clone()?;
+        let chart_image = |mut annotated: Mat| -> Result<()> {
             draw_chart(&mut annotated, &self.face, self.reading.as_ref())?;
             runtime::jpeg(&annotated, &dir.join("Chart_Detections").join(&jpg), false)?;
-            Ok(start.elapsed())
+            Ok(())
         };
-        let mut traits = || -> Result<_> {
+        let (rows, elapsed, refinement) = {
             let refinement = refiner
                 .map(|r| r.apply(&self.corrected, &mut self.det, s))
                 .transpose()?;
@@ -475,27 +560,34 @@ impl PhotoExport {
                 reading: self.reading.as_ref(),
             }
             .rows(&self.corrected, &self.det)?;
-            Ok((rows, tick.elapsed(), refinement))
+            (rows, tick.elapsed(), refinement)
         };
-        let (image_result, feature_result) = if parallel {
-            rayon::join(chart_image, traits)
-        } else {
-            (chart_image(), traits())
-        };
-        let chart_duration = image_result?;
-        let (rows, elapsed, refinement) = feature_result?;
+        // All pixel readers finish before either branch can draw. Only
+        // the chart needs a copy. Each encoder owns its own output path.
         let tick = Instant::now();
-        if !rows.is_empty() {
-            if s.outlines {
-                draw_objects(&mut self.corrected, &self.det, s, false)?;
+        let copy = self.corrected.try_clone()?;
+        let mut prediction = || -> Result<()> {
+            if !rows.is_empty() {
+                if s.outlines {
+                    draw_objects(&mut self.corrected, &self.det, s, false)?;
+                }
+                runtime::jpeg(
+                    &self.corrected,
+                    &dir.join("Image_Predictions").join(&jpg),
+                    false,
+                )?;
             }
-            runtime::jpeg(
-                &self.corrected,
-                &dir.join("Image_Predictions").join(&jpg),
-                false,
-            )?;
+            Ok(())
+        };
+        if parallel {
+            let (a, b) = rayon::join(|| chart_image(copy), prediction);
+            a?;
+            b?;
+        } else {
+            chart_image(copy)?;
+            prediction()?;
         }
-        let images = (chart_duration + tick.elapsed()).as_secs_f64();
+        let images = tick.elapsed().as_secs_f64();
         let [chart, color, label] = self.timings.map(|t| t.as_secs_f64());
         let mut log = format!(
             "{} · {} rows · chart {chart:.3}s · color {color:.3}s · label {label:.3}s · traits {:.3}s · images {images:.3}s",
@@ -504,10 +596,15 @@ impl PhotoExport {
         if let Some(status) = refinement {
             log += &format!(" · {status}");
         }
-        Ok(CompletedPhoto { rows, log })
+        Ok(CompletedPhoto {
+            rows,
+            log,
+            warnings: self.warnings,
+        })
     }
 }
 struct CompletedPhoto {
+    warnings: Vec<String>,
     rows: Vec<Vec<String>>,
     log: String,
 }
@@ -515,6 +612,9 @@ impl CompletedPhoto {
     fn append(self, table: &mut Table, p: &mut Progress) -> Result<()> {
         p.check()?;
         table.append(&self.rows)?;
+        for warning in self.warnings {
+            p.log(warning);
+        }
         p.log(self.log);
         Ok(())
     }
@@ -540,7 +640,111 @@ fn reading(
         .transpose()
 }
 type DetectedBatch = (Vec<Vec<Object>>, Option<Vec<ChartDetection>>);
+struct Prepared {
+    batch: DetectedBatch,
+    segment: Duration,
+    chart: Duration,
+}
+struct Lookahead {
+    frame: Result<Mat>,
+    detected: Option<Prepared>,
+}
+type Fitted = Result<serde_json::Value>;
+
 impl Engine {
+    fn has_reserve(&self) -> bool {
+        runtime::memory_available(1536 << 20)
+            && runtime::remaining_vram(&self.device).is_some_and(|b| b >= 5 << 30)
+    }
+    // Shared-memory GPUs and CPU workers must leave room for the other
+    // in-flight image, OCR and encoders. Large batches keep their serial path.
+    fn host_overlap(&self, s: &Settings) -> bool {
+        s.batch_size == 1
+            && s.imgsz <= 2048
+            && runtime::available_cpus() >= 8
+            && runtime::memory_available(1536 << 20)
+    }
+    fn can_prepare(&self, s: &Settings) -> bool {
+        if !self.device.discrete {
+            return self.host_overlap(s);
+        }
+        !self.device.generic
+            && runtime::memory_available(1536 << 20)
+            && runtime::remaining_vram(&self.device).is_some_and(|free| free > 1536 << 20)
+    }
+    // Receive exactly the next input. Report decode errors when that item
+    // is consumed in order. No speculative work may publish files or events.
+    fn fit_and_prepare(
+        &mut self,
+        rx: &mut std::sync::mpsc::Receiver<Result<Mat>>,
+        img: &mut Mat,
+        face: &ChartDetection,
+        s: &Settings,
+        stop: &AtomicBool,
+        palette: &mut chart::Palette,
+    ) -> Result<(Lookahead, Fitted, Duration)> {
+        std::thread::scope(|scope| {
+            let task = scope.spawn(move || {
+                let frame = rx.recv().context("Photo decoder stopped")?;
+                let detected = match &frame {
+                    Ok(frame) if !stop.load(Ordering::Relaxed) => self.prepare(frame, s, stop),
+                    _ => None,
+                };
+                Ok::<_, anyhow::Error>(Lookahead { frame, detected })
+            });
+            let tick = Instant::now();
+            let fit = palette.fit(img, face, s);
+            let color_time = tick.elapsed();
+            let ahead = task
+                .join()
+                .map_err(|_| anyhow::anyhow!("Detection interrupted"))?;
+            ensure!(!stop.load(Ordering::Relaxed), "Stopped");
+            Ok((ahead?, fit, color_time))
+        })
+    }
+    fn collect_reader(
+        &mut self,
+        pending: &mut Option<std::sync::mpsc::Receiver<(Adapter, Reader)>>,
+    ) -> Result<()> {
+        if let Some(rx) = pending.take() {
+            let (device, reader) = rx.recv().context("Label processing stopped")?;
+            if device == self.device {
+                self.labels = reader;
+            }
+        }
+        Ok(())
+    }
+    // Speculation never changes providers. Failures go through normal
+    // ordered detection and its established retry and CPU recovery policy.
+    fn prepare(&mut self, frame: &Mat, s: &Settings, stop: &AtomicBool) -> Option<Prepared> {
+        let tick = Instant::now();
+        match self
+            .segment
+            .batch(std::slice::from_ref(frame), s, &self.device)
+        {
+            Ok(objects) if !stop.load(Ordering::Relaxed) => {
+                let segment = tick.elapsed();
+                let chart = Instant::now();
+                let faces = match self.detector.find(frame, &self.device) {
+                    Ok(faces) => Some(faces),
+                    Err(_) => {
+                        self.detector = Detector::default();
+                        None
+                    }
+                };
+                Some(Prepared {
+                    batch: (objects, faces),
+                    segment,
+                    chart: chart.elapsed(),
+                })
+            }
+            Ok(_) => None,
+            Err(_) => {
+                self.segment.clear();
+                None
+            }
+        }
+    }
     fn detect_batch(
         &mut self,
         frames: &[Mat],
@@ -653,9 +857,8 @@ impl Engine {
             }
             if job.mode != Mode::Chart {
                 p.check()?;
-                match chart::fit(&img, face, s) {
-                    Ok((corrected, report)) => {
-                        img = corrected;
+                match chart::Palette::default().fit(&mut img, face, s) {
+                    Ok(report) => {
                         if let Some(refiner) = refiner {
                             let status = refiner.apply(&img, &mut objects, s)?;
                             summary += &format!(" · {status}");

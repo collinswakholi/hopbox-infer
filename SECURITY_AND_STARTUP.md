@@ -1,14 +1,14 @@
 # Startup and managed Windows installations
 
-## Windows desktop 1.0.1
+## Windows desktop 1.0.3
 
 Download the installer or Windows ZIP and SHA256SUMS.txt from the same
-[GitHub release](https://github.com/collinswakholi/hopbox-infer/releases/tag/v1.0.1).
-Compare the output of `Get-FileHash .\HopBox-Infer-Setup-1.0.1.exe -Algorithm SHA256`
+[GitHub release](https://github.com/collinswakholi/hopbox-infer/releases/tag/v1.0.3).
+Compare the output of `Get-FileHash .\HopBox-Infer-Setup-1.0.3.exe -Algorithm SHA256`
 with the installer entry. Both the app and setup are unsigned. If blocked, ask
 your administrator to review the file and digest. Keep security controls enabled.
 
-Install the Microsoft Edge WebView2 Runtime before running offline. Keep native
+The native Rust desktop works offline without WebView2. Keep native
 DLLs and models beside the executable. In PowerShell, run these from the
 installation folder for a diagnostic report or to start in CPU mode.
 
@@ -17,7 +17,7 @@ installation folder for a diagnostic report or to start in CPU mode.
 .\HopBox-Infer.exe --cpu
 ```
 
-The desktop stores local state under `%LOCALAPPDATA%\HopBox-Infer\desktop`.
+The desktop stores local state under `%LOCALAPPDATA%\HopBox-Infer-1.0.3\desktop`.
 Review diagnostic files before sharing. Close HopBox before upgrading. Setup
 retains the previous installation beside the destination. To roll back, close
 HopBox and open the executable in that previous folder.
