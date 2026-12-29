@@ -1529,8 +1529,42 @@ pub fn run_from_json_ex(
     progress: &mut dyn FnMut(&str),
     ffc_cache: Option<Arc<FfcGainCache>>,
 ) -> Result<RunOutcome> {
-    let image_path = json_str(req, &["image", "input", "image_path"])
-        .ok_or_else(|| Error::Message("run requires image".into()))?;
+    run_pipeline(req, progress, ffc_cache, None, Some(&load_neutrals()))
+}
+
+/// Fit an already decoded chart without intermediate files. The disk worker and
+/// desktop use the same sampling, cross-validation and correction code.
+pub fn fit_chart(
+    image: &Rgb8,
+    handshake: Value,
+    method: &str,
+    gamma: bool,
+    wb: bool,
+) -> Result<RunOutcome> {
+    let req = json!({
+        "handshake": handshake, "model": method, "do_gc": gamma, "do_wb": wb,
+        "do_ffc": false, "do_cc": true, "cross_validate": true, "phase2_teacher": false,
+        "preview_mode": "none", "write_output": false
+    });
+    // Use the built-in named neutrals for each chart. The standalone desktop
+    // must not pick up another application's chart files from its working directory.
+    run_pipeline(
+        &req,
+        &mut |_| {},
+        None,
+        Some(RgbImage::from_srgb_u8(image)),
+        None,
+    )
+}
+
+fn run_pipeline(
+    req: &Value,
+    progress: &mut dyn FnMut(&str),
+    ffc_cache: Option<Arc<FfcGainCache>>,
+    input: Option<RgbImage>,
+    neutrals: Option<&HashMap<String, Vec<String>>>,
+) -> Result<RunOutcome> {
+    let on_disk = input.is_none();
     let handshake = load_handshake_value(req)?;
     let crop = json_f64(req, &["crop"], 0.75);
     let face = json_i64(req, &["face"], 0).max(0) as usize;
@@ -1554,21 +1588,31 @@ pub fn run_from_json_ex(
     validate_stage_input(&settings, do_ffc, stages.do_gc, stages.do_wb)?;
     let mapping = mapping_from_req(req);
     let sampling = sampling_from_req(req);
-    let neutrals = load_neutrals();
 
-    let output = PathBuf::from(
-        json_str(req, &["output", "output_path"])
-            .ok_or_else(|| Error::Message("run requires output".into()))?,
-    );
-    let report = PathBuf::from(json_str(req, &["report"]).unwrap_or("report.json"));
-    let model_out = PathBuf::from(json_str(req, &["model_out"]).unwrap_or("model.json"));
+    let (output, report, model_out) = if on_disk {
+        let output = json_str(req, &["output", "output_path"])
+            .ok_or_else(|| Error::Message("run requires output".into()))?;
+        (
+            PathBuf::from(output),
+            PathBuf::from(json_str(req, &["report"]).unwrap_or("report.json")),
+            PathBuf::from(json_str(req, &["model_out"]).unwrap_or("model.json")),
+        )
+    } else {
+        Default::default()
+    };
     let preview_dir = json_str(req, &["preview_dir"]).map(PathBuf::from);
     let lut_out = json_str(req, &["lut_out"]).map(PathBuf::from);
     let write_output = json_bool(req, &["write_output"], true);
     let preview_mode = PreviewMode::from_req(req);
 
     progress("Loading image");
-    let loaded = load_image(image_path)?;
+    let loaded = match input {
+        Some(frame) => frame,
+        None => load_image(
+            json_str(req, &["image", "input", "image_path"])
+                .ok_or_else(|| Error::Message("run requires image".into()))?,
+        )?,
+    };
     let (spec, before_patches, chart_type) = sample_faces(loaded.view(), &faces, sampling)?;
     let mut work = rgb_image_into_array3(loaded)?;
     let has_chart = !before_patches.is_empty();
@@ -1670,7 +1714,7 @@ pub fn run_from_json_ex(
     if stages.do_gc {
         progress("GC");
         let t = Instant::now();
-        let gc = fit_gc(&spec, &patches, Some(&neutrals))?;
+        let gc = fit_gc(&spec, &patches, neutrals)?;
         if defer_fused_ffc_gc {
             apply_ffc_gc_fused_inplace(
                 &mut work,
@@ -1696,7 +1740,7 @@ pub fn run_from_json_ex(
     if stages.do_wb {
         progress("WB");
         let t = Instant::now();
-        let wb = fit_wb(&spec, &patches, Some(&neutrals))?;
+        let wb = fit_wb(&spec, &patches, neutrals)?;
         apply_wb_inplace(&mut work, &wb);
         saved.wb_diag = Some(wb.diag);
         patches = sample_work(&work, &faces, sampling)?.1;
@@ -1775,10 +1819,12 @@ pub fn run_from_json_ex(
             &settings.input_space
         },
     )?;
-    if let Some(parent) = model_out.parent() {
-        std::fs::create_dir_all(parent)?;
+    if on_disk {
+        if let Some(parent) = model_out.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&model_out, serde_json::to_string_pretty(&saved)?)?;
     }
-    std::fs::write(&model_out, serde_json::to_string_pretty(&saved)?)?;
     if json_bool(req, &["phase2_teacher"], true) {
         if let Ok(teacher) = emit_rpcc2_teacher(&patches, Some(&settings)) {
             let teacher_path = model_out.with_file_name("teacher_rpcc2.json");
@@ -1846,10 +1892,12 @@ pub fn run_from_json_ex(
     }
     attach_ffc_plane(&mut report_json, &saved);
     attach_process(&mut report_json, &saved, req);
-    if let Some(parent) = report.parent() {
-        std::fs::create_dir_all(parent)?;
+    if on_disk {
+        if let Some(parent) = report.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&report, serde_json::to_string_pretty(&report_json)?)?;
     }
-    std::fs::write(&report, serde_json::to_string_pretty(&report_json)?)?;
 
     Ok(RunOutcome {
         output,

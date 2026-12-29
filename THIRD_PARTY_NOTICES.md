@@ -3,6 +3,22 @@
 Original HopBox application code: Copyright (C) 2026 Collins Wakholi,
 GNU AGPL-3.0-only; see [LICENSE](LICENSE). This does not replace upstream licenses.
 
+## Rust desktop 1.0.1
+
+The portable desktop application uses the original FP32 models, the Rust
+color worker, native OpenCV, ONNX Runtime and DirectML. The Windows interface
+uses Tao and Wry with the system WebView2 Runtime. The Python runtime entries
+below describe the earlier 1.0.0 distribution. Python is used separately
+for development and validation of 1.0.1.
+
+The desktop dependency versions are recorded in `desktop/Cargo.lock` in
+the source tree. The portable ZIP includes the Cargo package inventory in
+`licenses/crates.json`, collected crate notices in `licenses/rust`, OpenCV
+and native dependency notices in `licenses/vcpkg`, and ONNX Runtime notices
+in `licenses/ort`. See `portable.json` for the files in that particular build.
+
+## Shared components and the 1.0.0 distribution
+
 | Component | Origin / terms | Use in HopBox |
 | --- | --- | --- |
 | Hop and chart YOLO models | Ultralytics-derived trained graphs; AGPL-3.0 terms apply absent a separately applicable license. [Upstream licensing](https://www.ultralytics.com/license) | Same FP32 ONNX artifacts used in validation. ONNX conversion does not remove upstream terms. |

@@ -1,5 +1,29 @@
 # Startup and managed Windows installations
 
+## Windows desktop 1.0.1
+
+Download the installer or Windows ZIP and SHA256SUMS.txt from the same
+[GitHub release](https://github.com/collinswakholi/hopbox-infer/releases/tag/v1.0.1).
+Compare the output of `Get-FileHash .\HopBox-Infer-Setup-1.0.1.exe -Algorithm SHA256`
+with the installer entry. Both the app and setup are unsigned. If blocked, ask
+your administrator to review the file and digest. Keep security controls enabled.
+
+Install the Microsoft Edge WebView2 Runtime before running offline. Keep native
+DLLs and models beside the executable. In PowerShell, run these from the
+installation folder for a diagnostic report or to start in CPU mode.
+
+```powershell
+.\HopBox-Infer.exe --diagnose "$env:TEMP\HopBox-diagnostic.txt"
+.\HopBox-Infer.exe --cpu
+```
+
+The desktop stores local state under `%LOCALAPPDATA%\HopBox-Infer\desktop`.
+Review diagnostic files before sharing. Close HopBox before upgrading. Setup
+retains the previous installation beside the destination. To roll back, close
+HopBox and open the executable in that previous folder.
+
+## Historical 1.0.0 launcher
+
 The 1.0.0 launcher begins persistent logging before application imports and
 reports missing/changed files and native exit codes directly. It retries once on
 CPU after native exit `0xC0000005` before models are ready, while preserving the

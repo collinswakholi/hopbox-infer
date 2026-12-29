@@ -1,0 +1,9 @@
+$ErrorActionPreference='Stop'
+if (!$env:VCPKG_ROOT) {$env:VCPKG_ROOT='C:\vcpkg'}
+$cvRoot = Join-Path $env:VCPKG_ROOT 'installed\x64-windows'
+$env:OPENCV_INCLUDE_PATHS="$cvRoot\include\opencv4"
+$env:OPENCV_LINK_PATHS="$cvRoot\lib"
+$env:OPENCV_LINK_LIBS='opencv_world4'
+if (!$env:LIBCLANG_PATH) {$env:LIBCLANG_PATH='C:\Program Files\LLVM\bin'}
+$env:PATH="$cvRoot\bin;$env:LIBCLANG_PATH;$env:PATH"
+$env:CARGO_TARGET_DIR = Join-Path $PSScriptRoot 'target'

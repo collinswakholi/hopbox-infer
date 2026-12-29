@@ -1,0 +1,6 @@
+target/
+
+# Workstation-only performance trials and release planning notes
+/experiments/
+/INVESTIGATION.md
+/RELEASE_PLAN.md

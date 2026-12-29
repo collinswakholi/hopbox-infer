@@ -12,9 +12,12 @@ fn bilinear(image:&[u8],h:usize,w:usize,r:f64,c:f64)->f64 {
     let bottom=(1.0-dc)*pixel(image,h,w,r1,c0)+dc*pixel(image,h,w,r1,c1);
     (1.0-dr)*top+dr*bottom
 }
-fn lbp(image:&[u8],h:usize,w:usize,r:usize,c:usize)->u8 {
-    let offsets=[(0.0,1.0),(-0.70711,0.70711),(-1.0,0.0),(-0.70711,-0.70711),
-                 (0.0,-1.0),(0.70711,-0.70711),(1.0,0.0),(0.70711,0.70711)];
+// The reference rounds these sample offsets to five decimals before interpolation.
+pub(crate) const DIAGONAL: f64 = 0.70711;
+pub(crate) fn lbp(image:&[u8],h:usize,w:usize,r:usize,c:usize)->u8 {
+    let d = DIAGONAL;
+    let offsets=[(0.0,1.0),(-d,d),(-1.0,0.0),(-d,-d),
+                 (0.0,-1.0),(d,-d),(1.0,0.0),(d,d)];
     let mut code=0u8;
     for (i,(dr,dc)) in offsets.iter().enumerate() {
         if bilinear(image,h,w,r as f64+dr,c as f64+dc)-image[r*w+c] as f64>=0.0 {code|=1<<i;}
@@ -31,16 +34,51 @@ pub unsafe extern "C" fn hopbox_lbp(input:*const u8,h:usize,w:usize,output:*mut 
     0
 }
 
+pub(crate) struct ChannelHistogram {
+    hist: [u64; 256],
+    lbps: [u64; 256],
+}
+
+impl ChannelHistogram {
+    pub(crate) fn new() -> Self {
+        Self { hist: [0; 256], lbps: [0; 256] }
+    }
+
+    #[inline]
+    pub(crate) fn record(&mut self, pixel: u8, code: u8) {
+        self.hist[pixel as usize] += 1;
+        self.lbps[code as usize] += 1;
+    }
+
+    pub(crate) fn scalar(src: &[u8], h: usize, w: usize) -> Self {
+        let mut counts = Self::new();
+        for r in 0..h {
+            for c in 0..w {
+                counts.record(src[r*w+c], lbp(src,h,w,r,c));
+            }
+        }
+        counts
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn hopbox_channel_features(input:*const u8,h:usize,w:usize,output:*mut f64)->i32 {
     if input.is_null() || output.is_null() || h==0 || w==0 {return -1;}
     let Some(n)=h.checked_mul(w) else {return -2;};
-    let src=slice::from_raw_parts(input,n);let out=slice::from_raw_parts_mut(output,30);
-    let mut hist=[0u64;256];let mut lbps=[0u64;256];let mut max_code=0usize;
-    for r in 0..h {for c in 0..w {
-        hist[src[r*w+c] as usize]+=1;
-        let code=lbp(src,h,w,r,c) as usize;lbps[code]+=1;max_code=max_code.max(code);
-    }}
+    let src=slice::from_raw_parts(input,n);
+    // Keep the standalone DLL on the scalar path with dense reductions.
+    let counts = ChannelHistogram::scalar(src,h,w);
+    slice::from_raw_parts_mut(output,30).copy_from_slice(&channel_statistics::<false>(src,h,w,counts));
+    0
+}
+
+pub(crate) fn channel_statistics<const SKIP_EMPTY: bool>(
+    src: &[u8], h: usize, w: usize, counts: ChannelHistogram,
+) -> [f64; 30] {
+    let ChannelHistogram { hist, lbps } = counts;
+    let max_code = lbps.iter().rposition(|&count| count != 0).unwrap_or(0);
+    let n = src.len();
+    let mut out = [0.; 30];
     // Preserve density=True histogram followed by the original normalization.
     let mut density=[0.0;256];let mut total_density=0.0;
     for i in 0..256 {density[i]=hist[i] as f64/(255.0/256.0)/n as f64;total_density+=density[i];}
@@ -81,12 +119,15 @@ pub unsafe extern "C" fn hopbox_channel_features(input:*const u8,h:usize,w:usize
         let denom=pairs.max(1) as f64;let mut mean_i=0.0;let mut mean_j=0.0;
         let mut contrast=0.0;let mut dissimilarity=0.0;let mut homogeneity=0.0;let mut asm=0.0;
         for i in 0..256 {for j in 0..256 {
+            // Keep the accumulation order of every contributing pair unchanged.
+            if SKIP_EMPTY && matrix[i*256+j]==0 {continue;}
             let p=matrix[i*256+j] as f64/denom;let d=i as f64-j as f64;
             mean_i+=i as f64*p;mean_j+=j as f64*p;
             contrast+=p*d*d;dissimilarity+=p*d.abs();homogeneity+=p*(1.0/(1.0+d*d));asm+=p*p;
         }}
         let mut vi=0.0;let mut vj=0.0;let mut covariance=0.0;
         for i in 0..256 {for j in 0..256 {
+            if SKIP_EMPTY && matrix[i*256+j]==0 {continue;}
             let p=matrix[i*256+j] as f64/denom;let di=i as f64-mean_i;let dj=j as f64-mean_j;
             vi+=p*(di*di);vj+=p*(dj*dj);covariance+=p*(di*dj);
         }}
@@ -94,7 +135,7 @@ pub unsafe extern "C" fn hopbox_channel_features(input:*const u8,h:usize,w:usize
         for (a,v) in props.iter_mut().zip([contrast,dissimilarity,correlation,homogeneity,asm.sqrt(),asm]) {*a+=v/4.0;}
     }
     out[24..30].copy_from_slice(&props);
-    0
+    out
 }
 
 #[no_mangle]

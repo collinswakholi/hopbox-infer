@@ -15,6 +15,11 @@ public sealed class InstallOptions {
     public bool Quiet, Launch=true;
 }
 public static class Setup {
+    static bool IsDesktopInstall(string root) {
+        return File.Exists(Path.Combine(root,"HopBox-Infer.exe")) &&
+               File.Exists(Path.Combine(root,"portable.json")) &&
+               File.Exists(Path.Combine(root,"models","portable","hops_fp32.onnx"));
+    }
     public static string NormalizeTarget(string value) {
         if(String.IsNullOrWhiteSpace(value)||!Path.IsPathRooted(value)||value.StartsWith("\\\\")) throw new ArgumentException("Choose an absolute folder on a local drive.");
         string target=Path.GetFullPath(value).TrimEnd('\\','/');
@@ -24,6 +29,10 @@ public static class Setup {
             if(!String.IsNullOrEmpty(protectedFolder)&&String.Equals(target,protectedFolder,StringComparison.OrdinalIgnoreCase)) throw new ArgumentException("Choose a dedicated HopBox-Infer subfolder inside that location.");
         }
         bool existingApp=File.Exists(Path.Combine(target,"HopBox-Infer.exe"))&&File.Exists(Path.Combine(target,"python","pythonw.exe"))&&Directory.Exists(Path.Combine(target,"app"));
+#if DESKTOP_PAYLOAD
+        existingApp=existingApp||IsDesktopInstall(target);
+#endif
+        if(Directory.Exists(target)&&(File.GetAttributes(target)&FileAttributes.ReparsePoint)!=0) throw new ArgumentException("Choose an installation folder that is not a link or junction.");
         if(Directory.Exists(target)&&Directory.GetFileSystemEntries(target).Length!=0&&!existingApp) throw new ArgumentException("This folder contains other files. Choose an empty folder or an existing HopBox Infer installation.");
         return target;
     }
@@ -39,6 +48,13 @@ public static class Setup {
         Directory.CreateDirectory(destination);
         using(var payload=Assembly.GetExecutingAssembly().GetManifestResourceStream(resource)) {
             if(payload==null) throw new IOException("This installer does not include the selected component.");
+#if DESKTOP_PAYLOAD
+            using(var sha=System.Security.Cryptography.SHA256.Create()) {
+                if(BitConverter.ToString(sha.ComputeHash(payload)).Replace("-","")!=Branding.PayloadHash)
+                    throw new IOException("The embedded package is damaged. Download the installer again.");
+                payload.Position=0;
+            }
+#endif
             using(var zip=new ZipArchive(payload,ZipArchiveMode.Read)) {
                 long total=0,done=0; foreach(var entry in zip.Entries) total+=entry.Length;
                 foreach(var entry in zip.Entries) {
@@ -65,7 +81,11 @@ public static class Setup {
             phase="extracting the new installation";
             staging=Path.Combine(parent,".hopbox-install-"+Guid.NewGuid().ToString("N")); Directory.CreateDirectory(staging);
             Extract("HopBoxPayload","HopBox-Infer\\",staging,update,0,95);
+#if DESKTOP_PAYLOAD
+            if(!IsDesktopInstall(staging)) throw new IOException("The desktop package is incomplete.");
+#else
             if(!File.Exists(Path.Combine(staging,"HopBox-Infer.exe"))||!File.Exists(Path.Combine(staging,"app","hopbox-code.zip"))) throw new IOException("The package is incomplete.");
+#endif
             File.WriteAllText(Path.Combine(staging,"installation.json"),new JavaScriptSerializer().Serialize(new { version=Branding.Version,components="core",installed_utc=DateTime.UtcNow.ToString("o"),destination=target }));
             if(Directory.Exists(target)) {
                 phase="preserving the previous installation";
@@ -166,7 +186,12 @@ public sealed class InstallWizard : Form {
             } catch(Exception error) { MessageBox.Show(this,"Could not use that folder: "+error.Message,Text,MessageBoxButtons.OK,MessageBoxIcon.Warning); }
         };
         AddLabel("Choose a location approved by your administrator. Program Files may require\nadministrator consent. User data is stored separately; the app runs as your user.",30,197,600,48,9,FontStyle.Regular);
-        AddLabel("Components",30,264,580,25,11,FontStyle.Bold); AddLabel("✓  Core, CPU + DirectML  (required, about 584 MB)",30,298,600,27,10,FontStyle.Bold);
+        AddLabel("Components",30,264,580,25,11,FontStyle.Bold);
+#if DESKTOP_PAYLOAD
+        AddLabel("✓  Desktop, CPU + DirectML  (requires WebView2 Runtime)",30,298,600,27,10,FontStyle.Bold);
+#else
+        AddLabel("✓  Core, CPU + DirectML  (required, about 584 MB)",30,298,600,27,10,FontStyle.Bold);
+#endif
         AddLabel("For CPU and compatible Intel, AMD Radeon or NVIDIA DirectX 12 GPUs.",53,329,577,25,9,FontStyle.Regular);
         adapters=AddLabel("Checking graphics adapters...",53,365,577,72,9,FontStyle.Regular);
         desktop=new CheckBox { Text="Create a desktop shortcut",Bounds=new Rectangle(30,454,305,28),Checked=true }; Controls.Add(desktop);

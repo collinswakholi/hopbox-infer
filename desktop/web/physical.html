@@ -1,0 +1,38 @@
+<div class="group">
+  <label class="check option-toggle" title="Adjust object edges before measuring shape, color and texture.">
+    <input id="refine" type="checkbox" aria-describedby="refine-help"> Refine outlines (GrabCut)
+  </label>
+  <p class="hint" id="refine-help">Uses refined edges for measurements. CPU threads scale automatically.</p>
+</div>
+<fieldset id="physical" class="group">
+  <label class="check option-toggle"><input type="checkbox" id="physical-enabled"> Measure in millimeters</label>
+  <div id="physical-fields" hidden>
+    <label class="stack">Patch shape
+      <select id="patch-shape"><option value="square">Square</option><option value="rectangle">Rectangular</option></select>
+    </label>
+    <p class="hint" id="patch-help">Measure the colored square only. Exclude the gaps.</p>
+    <div class="setting-grid">
+      <label class="stack"><span id="patch-label">Patch side (mm)</span>
+        <input id="patch-width" type="number" min="0" step="any" placeholder="Enter size" aria-describedby="patch-help">
+      </label>
+      <label class="stack" id="height-row" hidden>Height (mm)
+        <input id="patch-height" type="number" min="0" step="any" placeholder="Enter size">
+      </label>
+      <label class="stack">Minimum valid patches
+        <input id="patch-min" type="number" min="1" max="140" step="1" value="12">
+      </label>
+    </div>
+    <label class="stack">Calibration scope
+      <select id="scope"><option value="each">Each photo</option><option value="shared">Reference photo</option></select>
+    </label>
+    <div id="reference-row" hidden>
+      <div class="setting-grid"><button type="button" id="use-reference">Use current photo</button><button type="button" id="pick-reference">Browse</button></div>
+      <p class="hint" id="reference-name"></p>
+      <p class="hint">A change above 3% in either chart spacing withholds metric traits.</p>
+    </div>
+    <label class="stack">Scale method
+      <select id="scale-method"><option value="combined">Combined</option><option value="independent">Independent axes</option></select>
+    </label>
+    <p class="hint" id="calibration-help" aria-live="polite"></p>
+  </div>
+</fieldset>
