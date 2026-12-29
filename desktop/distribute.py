@@ -89,8 +89,11 @@ def main():
     out.mkdir(parents=True, exist_ok=False)
     prefix = f"HopBox-Infer-{version}"
     archive = out / f"{prefix}-Windows.zip"
-    with (zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=1) as app,
-          zipfile.ZipFile(out / f"{prefix}-Licenses.zip", "x", zipfile.ZIP_DEFLATED) as licenses):
+    # Some vendored files predate the ZIP timestamp range. Clamp metadata only.
+    with (zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=1,
+                          strict_timestamps=False) as app,
+          zipfile.ZipFile(out / f"{prefix}-Licenses.zip", "x", zipfile.ZIP_DEFLATED,
+                          strict_timestamps=False) as licenses):
         for name, path in paths.items():
             app.write(path, "HopBox-Infer/" + name)
             if name.startswith("licenses/") or name in ("NOTICE", "LICENSE", "THIRD_PARTY_NOTICES.md"):
