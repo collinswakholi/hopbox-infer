@@ -1,26 +1,27 @@
 # HopBox Infer
 
-Measure the size, shape, colour and texture of hops from HopBox tray photos.
-The app reads sample labels and saves a table you can open in Excel.
+HopBox Infer measures the size, shape, colour and texture of individual hops in tray photos.
+It reads sample labels and saves the results in a CSV file you can open in Excel.
 Your photos stay on your PC.
 
 **[Download the Windows installer](https://github.com/collinswakholi/hopbox-infer/releases/download/v1.0.3/HopBox-Infer-Setup-1.0.3.exe)** · [Portable ZIP](https://github.com/collinswakholi/hopbox-infer/releases/download/v1.0.3/HopBox-Infer-1.0.3-Windows.zip) · [What’s new in 1.0.3](docs/RELEASE_1.0.3.md)
 
+![HopBox Infer walkthrough showing photo import, chart alignment, hop outlines, colour correction and CSV export](docs/images/hopbox-walkthrough.gif)
+
 ## Install on Windows
 
-Use the **installer** for most PCs. Close HopBox if it’s already open,
-run the downloaded file and click **Install**. For a portable copy, extract
-the whole ZIP and open `HopBox-Infer.exe`.
+Close HopBox before upgrading. Run the installer and click **Install**.
+For the portable version, extract the entire ZIP and open `HopBox-Infer.exe`.
 
-You’ll need 64-bit Windows 10 or 11 with a DirectX 12 graphics driver for GPU inference.
-Setup uses .NET Framework 4.8 and needs 1.4 GB of free space.
-The native desktop works offline. CPU inference is available.
+- The app works offline on **64-bit Windows 10 or 11**.
+- **Setup** requires .NET Framework 4.8 and 1.4 GB of free space.
+- **Processing** runs on the CPU or a GPU with a DirectX 12 driver.
 
 ## Run your first folder
 
 1. Click **Import folder** and choose a folder of tray photos.
-2. Select a photo. Use **Detections** to check the hop outlines and **Chart**
-   to check that the colour chart is visible.
+2. Select a photo. Open **Chart** to check that the grid lines up with the colour patches.
+   Use **Detections** to inspect the hop outlines.
 3. Under **Output**, choose an empty folder for the results.
 4. Click **Run folders**. Follow progress in **Activity**.
 
@@ -35,7 +36,8 @@ enter the size of one coloured patch on your chart, excluding the gaps.
 The app uses at least 12 valid patches by default. If it can’t calculate a
 reliable scale, it keeps the pixel measurements and leaves the metric cells blank.
 
-**Continuing an older study?** Check your colour correction setting. The default is RPCC2. For the previous CSV layout, choose
+**Continuing an older study?** Check your colour correction setting. The default is RPCC2.
+For the previous CSV layout, choose
 **Output → CSV column order → Original order**.
 
 [User guide](desktop/README.md) · [Installation help](SECURITY_AND_STARTUP.md) · [Build from source](desktop/BUILD.md) · [Test results](desktop/VALIDATION.md)
